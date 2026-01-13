@@ -1,0 +1,178 @@
+version: '3.8'
+
+# ============================================
+# Local RAG Chatbot Stack
+# ============================================
+# This Docker Compose file sets up a complete local
+# RAG (Retrieval-Augmented Generation) system with:
+# - n8n: Workflow automation platform
+# - Ollama: Local LLM inference
+# - Qdrant: Vector database for semantic search
+# ============================================
+
+services:
+  # ----------------------------------------
+  # n8n - Workflow Automation
+  # ----------------------------------------
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # Basic Configuration
+      - N8N_HOST=0.0.0.0
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+
+      # Security (change in production!)
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_PASSWORD:-changeme}
+
+      # RAG Configuration - Environment Variables
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - QDRANT_BASE_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-documents}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-nomic-embed-text}
+      - CHAT_MODEL=${CHAT_MODEL:-llama3.2}
+      - EMBEDDING_DIMENSION=${EMBEDDING_DIMENSION:-768}
+
+      # Chunking Configuration
+      - CHUNK_SIZE=${CHUNK_SIZE:-1000}
+      - CHUNK_OVERLAP=${CHUNK_OVERLAP:-200}
+      - TOP_K=${TOP_K:-5}
+
+      # Timezone
+      - GENERIC_TIMEZONE=${TIMEZONE:-UTC}
+      - TZ=${TIMEZONE:-UTC}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/home/node/workflows
+    networks:
+      - rag-network
+    depends_on:
+      - ollama
+      - qdrant
+
+  # ----------------------------------------
+  # Ollama - Local LLM Inference
+  # ----------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    environment:
+      - OLLAMA_HOST=0.0.0.0
+      # Uncomment for GPU support (NVIDIA)
+      # - NVIDIA_VISIBLE_DEVICES=all
+    networks:
+      - rag-network
+    # Uncomment for GPU support (NVIDIA)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # ----------------------------------------
+  # Qdrant - Vector Database
+  # ----------------------------------------
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__SERVICE__HTTP_PORT=6333
+    networks:
+      - rag-network
+
+  # ----------------------------------------
+  # Model Initialization (runs once)
+  # ----------------------------------------
+  ollama-init:
+    image: curlimages/curl:latest
+    container_name: ollama-init
+    depends_on:
+      - ollama
+    networks:
+      - rag-network
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Waiting for Ollama to be ready..."
+        until curl -s http://ollama:11434/api/tags > /dev/null 2>&1; do
+          echo "Ollama not ready, waiting..."
+          sleep 5
+        done
+        echo "Ollama is ready! Pulling required models..."
+
+        # Pull embedding model
+        echo "Pulling ${EMBEDDING_MODEL:-nomic-embed-text}..."
+        curl -X POST http://ollama:11434/api/pull -d '{"name": "${EMBEDDING_MODEL:-nomic-embed-text}"}'
+
+        # Pull chat model
+        echo "Pulling ${CHAT_MODEL:-llama3.2}..."
+        curl -X POST http://ollama:11434/api/pull -d '{"name": "${CHAT_MODEL:-llama3.2}"}'
+
+        echo "Model initialization complete!"
+    restart: "no"
+
+  # ----------------------------------------
+  # Qdrant Collection Initialization
+  # ----------------------------------------
+  qdrant-init:
+    image: curlimages/curl:latest
+    container_name: qdrant-init
+    depends_on:
+      - qdrant
+    networks:
+      - rag-network
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Waiting for Qdrant to be ready..."
+        until curl -s http://qdrant:6333/health > /dev/null 2>&1; do
+          echo "Qdrant not ready, waiting..."
+          sleep 2
+        done
+        echo "Qdrant is ready! Creating collection..."
+
+        # Create collection with proper vector dimensions
+        curl -X PUT "http://qdrant:6333/collections/${QDRANT_COLLECTION:-documents}" \
+          -H "Content-Type: application/json" \
+          -d '{
+            "vectors": {
+              "size": ${EMBEDDING_DIMENSION:-768},
+              "distance": "Cosine"
+            }
+          }'
+
+        echo "Collection initialization complete!"
+    restart: "no"
+
+volumes:
+  n8n_data:
+    driver: local
+  ollama_data:
+    driver: local
+  qdrant_data:
+    driver: local
+
+networks:
+  rag-network:
+    driver: bridge

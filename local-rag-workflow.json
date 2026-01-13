@@ -1,0 +1,572 @@
+{
+  "name": "Local RAG Chatbot - Document Ingestion & Chat",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ingest-document",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "webhook-ingest",
+      "name": "Webhook - Document Ingestion",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "ingest-document-webhook"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chat",
+        "options": {
+          "rawBody": false
+        }
+      },
+      "id": "webhook-chat",
+      "name": "Webhook - Chat Query",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 800],
+      "webhookId": "chat-query-webhook"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "condition-pdf",
+              "leftValue": "={{ $json.headers['content-type'] }}",
+              "rightValue": "application/pdf",
+              "operator": {
+                "type": "string",
+                "operation": "contains"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-pdf",
+      "name": "Check Document Type",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "operation": "text",
+        "options": {}
+      },
+      "id": "extract-pdf",
+      "name": "Extract Text from PDF",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [680, 200]
+    },
+    {
+      "parameters": {
+        "mode": "jsonToBinary",
+        "options": {}
+      },
+      "id": "convert-text",
+      "name": "Handle Text File",
+      "type": "n8n-nodes-base.moveBinaryData",
+      "typeVersion": 1.0,
+      "position": [680, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// TEXT CHUNKING NODE\n// ========================================\n// This node splits document text into overlapping chunks\n// for better semantic search and context retrieval.\n//\n// Configuration (via workflow variables or defaults):\n// - CHUNK_SIZE: Maximum characters per chunk (default: 1000)\n// - CHUNK_OVERLAP: Character overlap between chunks (default: 200)\n// ========================================\n\nconst CHUNK_SIZE = $env.CHUNK_SIZE ? parseInt($env.CHUNK_SIZE) : 1000;\nconst CHUNK_OVERLAP = $env.CHUNK_OVERLAP ? parseInt($env.CHUNK_OVERLAP) : 200;\n\n// Get the text content from the previous node\nconst inputText = $input.first().json.text || $input.first().json.data || '';\nconst filename = $input.first().json.filename || 'unknown';\nconst ingestionTimestamp = new Date().toISOString();\n\nif (!inputText || inputText.trim().length === 0) {\n  throw new Error('No text content found in the document');\n}\n\n// Clean and normalize the text\nconst cleanedText = inputText\n  .replace(/\\r\\n/g, '\\n')      // Normalize line endings\n  .replace(/\\n{3,}/g, '\\n\\n')   // Reduce multiple newlines\n  .replace(/\\s{2,}/g, ' ')      // Reduce multiple spaces\n  .trim();\n\n// Split text into chunks with overlap\nconst chunks = [];\nlet startIndex = 0;\nlet chunkIndex = 0;\n\nwhile (startIndex < cleanedText.length) {\n  // Calculate end index for this chunk\n  let endIndex = Math.min(startIndex + CHUNK_SIZE, cleanedText.length);\n  \n  // Try to break at a sentence boundary if possible\n  if (endIndex < cleanedText.length) {\n    const searchWindow = cleanedText.substring(endIndex - 100, endIndex + 100);\n    const sentenceEnd = searchWindow.search(/[.!?]\\s/);\n    if (sentenceEnd !== -1 && sentenceEnd < 150) {\n      endIndex = endIndex - 100 + sentenceEnd + 1;\n    }\n  }\n  \n  const chunkText = cleanedText.substring(startIndex, endIndex).trim();\n  \n  if (chunkText.length > 0) {\n    chunks.push({\n      json: {\n        chunk_id: `${filename}_chunk_${chunkIndex}`,\n        chunk_index: chunkIndex,\n        text: chunkText,\n        char_start: startIndex,\n        char_end: endIndex,\n        metadata: {\n          filename: filename,\n          ingestion_timestamp: ingestionTimestamp,\n          chunk_size: CHUNK_SIZE,\n          chunk_overlap: CHUNK_OVERLAP,\n          total_chars: cleanedText.length\n        }\n      }\n    });\n    chunkIndex++;\n  }\n  \n  // Move start index for next chunk (with overlap)\n  startIndex = endIndex - CHUNK_OVERLAP;\n  \n  // Prevent infinite loop\n  if (startIndex >= cleanedText.length - CHUNK_OVERLAP) {\n    break;\n  }\n}\n\nconsole.log(`Created ${chunks.length} chunks from document: ${filename}`);\n\nreturn chunks;"
+      },
+      "id": "chunk-text",
+      "name": "Chunk Document Text",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_BASE_URL || 'http://ollama:11434' }}/api/embeddings",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.EMBEDDING_MODEL || 'nomic-embed-text' }}\",\n  \"prompt\": {{ JSON.stringify($json.text) }}\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "generate-embedding",
+      "name": "Generate Embedding (Ollama)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// PREPARE QDRANT UPSERT PAYLOAD\n// ========================================\n// This node prepares the data structure required by Qdrant\n// for upserting vectors with associated metadata.\n// ========================================\n\nconst item = $input.first().json;\n\n// Get the embedding from Ollama response\nconst embedding = item.embedding;\n\nif (!embedding || !Array.isArray(embedding)) {\n  throw new Error('Invalid embedding received from Ollama');\n}\n\n// Get original chunk data (passed through from previous nodes)\nconst chunkData = $('Chunk Document Text').first().json;\n\n// Generate a unique point ID (Qdrant requires numeric or UUID)\nconst pointId = Date.now().toString() + '_' + Math.random().toString(36).substring(7);\n\nreturn {\n  json: {\n    points: [\n      {\n        id: pointId,\n        vector: embedding,\n        payload: {\n          text: chunkData.text,\n          chunk_id: chunkData.chunk_id,\n          chunk_index: chunkData.chunk_index,\n          filename: chunkData.metadata.filename,\n          ingestion_timestamp: chunkData.metadata.ingestion_timestamp,\n          char_start: chunkData.char_start,\n          char_end: chunkData.char_end\n        }\n      }\n    ]\n  }\n};"
+      },
+      "id": "prepare-qdrant-upsert",
+      "name": "Prepare Qdrant Upsert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.QDRANT_BASE_URL || 'http://qdrant:6333' }}/collections/{{ $env.QDRANT_COLLECTION || 'documents' }}/points",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "upsert-qdrant",
+      "name": "Upsert to Qdrant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// INGESTION SUCCESS RESPONSE\n// ========================================\n\nconst items = $input.all();\nconst successCount = items.filter(item => item.json.status === 'ok' || item.json.result).length;\n\nreturn {\n  json: {\n    success: true,\n    message: `Successfully ingested ${successCount} chunk(s) into Qdrant`,\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "ingestion-response",
+      "name": "Ingestion Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "respond-ingestion",
+      "name": "Respond to Ingestion Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2000, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// EXTRACT AND VALIDATE CHAT QUERY\n// ========================================\n// This node extracts the user's question from the webhook\n// and prepares it for embedding generation.\n// ========================================\n\nconst input = $input.first().json;\n\n// Extract query from various possible input formats\nconst query = input.body?.query || \n              input.body?.message || \n              input.body?.question ||\n              input.query ||\n              input.message ||\n              input.question;\n\nif (!query || typeof query !== 'string' || query.trim().length === 0) {\n  throw new Error('No valid query provided. Please send a JSON body with a \"query\", \"message\", or \"question\" field.');\n}\n\n// Get configurable top-K for retrieval\nconst topK = input.body?.top_k || input.top_k || parseInt($env.TOP_K || '5');\n\nreturn {\n  json: {\n    query: query.trim(),\n    top_k: topK,\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "extract-query",
+      "name": "Extract Chat Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 800]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_BASE_URL || 'http://ollama:11434' }}/api/embeddings",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.EMBEDDING_MODEL || 'nomic-embed-text' }}\",\n  \"prompt\": {{ JSON.stringify($json.query) }}\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "query-embedding",
+      "name": "Generate Query Embedding",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 800]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.QDRANT_BASE_URL || 'http://qdrant:6333' }}/collections/{{ $env.QDRANT_COLLECTION || 'documents' }}/points/search",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vector\": {{ JSON.stringify($json.embedding) }},\n  \"limit\": {{ $('Extract Chat Query').first().json.top_k }},\n  \"with_payload\": true,\n  \"with_vector\": false\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "search-qdrant",
+      "name": "Search Qdrant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 800]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// BUILD RAG PROMPT\n// ========================================\n// This node constructs the final prompt by combining:\n// 1. System instruction for grounding the response\n// 2. Retrieved document context from Qdrant\n// 3. The user's original question\n// ========================================\n\nconst searchResults = $input.first().json.result || [];\nconst originalQuery = $('Extract Chat Query').first().json.query;\n\n// Build context from retrieved chunks\nlet contextParts = [];\nlet sources = [];\n\nfor (let i = 0; i < searchResults.length; i++) {\n  const result = searchResults[i];\n  const payload = result.payload || {};\n  const score = result.score || 0;\n  \n  if (payload.text) {\n    contextParts.push(`[Document ${i + 1}] (Score: ${score.toFixed(4)})\\n${payload.text}`);\n    sources.push({\n      filename: payload.filename || 'unknown',\n      chunk_id: payload.chunk_id,\n      score: score\n    });\n  }\n}\n\nconst context = contextParts.join('\\n\\n---\\n\\n');\n\n// System instruction for grounded responses\nconst systemPrompt = `You are a helpful assistant that answers questions based ONLY on the provided document context. \n\nIMPORTANT RULES:\n1. Only use information from the provided context to answer questions\n2. If the context doesn't contain relevant information, say \"I don't have enough information in the provided documents to answer this question.\"\n3. Do not make up or infer information not present in the context\n4. When possible, cite which document(s) your answer is based on\n5. Be concise but thorough in your responses`;\n\n// Build the full prompt\nconst userPrompt = `DOCUMENT CONTEXT:\n${context || 'No relevant documents found.'}\n\n---\n\nUSER QUESTION: ${originalQuery}\n\nPlease answer the question based ONLY on the document context provided above.`;\n\nreturn {\n  json: {\n    system_prompt: systemPrompt,\n    user_prompt: userPrompt,\n    original_query: originalQuery,\n    context_chunks: searchResults.length,\n    sources: sources\n  }\n};"
+      },
+      "id": "build-prompt",
+      "name": "Build RAG Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 800]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OLLAMA_BASE_URL || 'http://ollama:11434' }}/api/chat",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"{{ $env.CHAT_MODEL || 'llama3.2' }}\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": {{ JSON.stringify($json.system_prompt) }}\n    },\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify($json.user_prompt) }}\n    }\n  ],\n  \"stream\": false,\n  \"options\": {\n    \"temperature\": 0.7,\n    \"top_p\": 0.9\n  }\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "chat-ollama",
+      "name": "Chat with Ollama",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 800]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// FORMAT CHAT RESPONSE\n// ========================================\n// This node formats the final response to return\n// to the user, including the answer and sources.\n// ========================================\n\nconst ollamaResponse = $input.first().json;\nconst promptData = $('Build RAG Prompt').first().json;\n\n// Extract the assistant's response\nconst answer = ollamaResponse.message?.content || \n               ollamaResponse.response || \n               'No response generated';\n\nreturn {\n  json: {\n    success: true,\n    query: promptData.original_query,\n    answer: answer,\n    sources: promptData.sources,\n    context_chunks_used: promptData.context_chunks,\n    model: ollamaResponse.model || 'unknown',\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "format-response",
+      "name": "Format Chat Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 800]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "respond-chat",
+      "name": "Respond to Chat Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1780, 800]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.QDRANT_BASE_URL || 'http://qdrant:6333' }}/collections/{{ $env.QDRANT_COLLECTION || 'documents' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"vectors\": {\n    \"size\": {{ $env.EMBEDDING_DIMENSION || 768 }},\n    \"distance\": \"Cosine\"\n  }\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "ensure-collection",
+      "name": "Ensure Qdrant Collection",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 100],
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// ERROR HANDLER - INGESTION\n// ========================================\n// Catches and formats errors during document ingestion\n// ========================================\n\nconst error = $input.first().json;\n\nreturn {\n  json: {\n    success: false,\n    error: 'Document ingestion failed',\n    details: error.message || JSON.stringify(error),\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "error-ingestion",
+      "name": "Error Handler - Ingestion",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1780, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// ERROR HANDLER - CHAT\n// ========================================\n// Catches and formats errors during chat queries\n// ========================================\n\nconst error = $input.first().json;\n\nreturn {\n  json: {\n    success: false,\n    error: 'Chat query failed',\n    details: error.message || JSON.stringify(error),\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "error-chat",
+      "name": "Error Handler - Chat",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 980]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respond-error-ingestion",
+      "name": "Respond Error - Ingestion",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2000, 480]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respond-error-chat",
+      "name": "Respond Error - Chat",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1780, 980]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ========================================\n// MERGE TEXT FROM PDF OR TEXT FILE\n// ========================================\n// Normalizes the text extraction output from both\n// PDF and plain text file processing paths.\n// ========================================\n\nconst items = $input.all();\nconst firstItem = items[0];\n\n// Get text from either PDF extraction or text file\nlet text = '';\nlet filename = 'unknown';\n\nif (firstItem.json.text) {\n  text = firstItem.json.text;\n} else if (firstItem.json.data) {\n  text = firstItem.json.data;\n} else if (firstItem.binary && firstItem.binary.data) {\n  // If binary data exists, try to get text from it\n  text = Buffer.from(firstItem.binary.data.data, 'base64').toString('utf-8');\n}\n\n// Try to get filename from various sources\nif (firstItem.json.filename) {\n  filename = firstItem.json.filename;\n} else if (firstItem.binary && firstItem.binary.data && firstItem.binary.data.fileName) {\n  filename = firstItem.binary.data.fileName;\n} else if ($('Webhook - Document Ingestion').first().json.body?.filename) {\n  filename = $('Webhook - Document Ingestion').first().json.body.filename;\n}\n\nreturn {\n  json: {\n    text: text,\n    filename: filename\n  }\n};"
+      },
+      "id": "merge-text",
+      "name": "Merge Text Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [780, 300]
+    }
+  ],
+  "connections": {
+    "Webhook - Document Ingestion": {
+      "main": [
+        [
+          {
+            "node": "Check Document Type",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Document Type": {
+      "main": [
+        [
+          {
+            "node": "Extract Text from PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Handle Text File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Text from PDF": {
+      "main": [
+        [
+          {
+            "node": "Merge Text Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handle Text File": {
+      "main": [
+        [
+          {
+            "node": "Merge Text Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Text Output": {
+      "main": [
+        [
+          {
+            "node": "Chunk Document Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chunk Document Text": {
+      "main": [
+        [
+          {
+            "node": "Generate Embedding (Ollama)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Embedding (Ollama)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Qdrant Upsert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Qdrant Upsert": {
+      "main": [
+        [
+          {
+            "node": "Upsert to Qdrant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert to Qdrant": {
+      "main": [
+        [
+          {
+            "node": "Ingestion Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ingestion Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Ingestion Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook - Chat Query": {
+      "main": [
+        [
+          {
+            "node": "Extract Chat Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Chat Query": {
+      "main": [
+        [
+          {
+            "node": "Generate Query Embedding",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Query Embedding": {
+      "main": [
+        [
+          {
+            "node": "Search Qdrant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Qdrant": {
+      "main": [
+        [
+          {
+            "node": "Build RAG Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build RAG Prompt": {
+      "main": [
+        [
+          {
+            "node": "Chat with Ollama",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat with Ollama": {
+      "main": [
+        [
+          {
+            "node": "Format Chat Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Chat Response": {
+      "main": [
+        [
+          {
+            "node": "Respond to Chat Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Handler - Ingestion": {
+      "main": [
+        [
+          {
+            "node": "Respond Error - Ingestion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Handler - Chat": {
+      "main": [
+        [
+          {
+            "node": "Respond Error - Chat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "RAG",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "Local LLM",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "Privacy",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ],
+  "triggerCount": 2,
+  "pinData": {}
+}
